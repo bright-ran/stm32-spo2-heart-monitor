@@ -1,0 +1,25 @@
+# Keil 编译产物
+Objects/
+Listings/
+*.o
+*.d
+*.crf
+*.axf
+*.hex
+*.bin
+*.lnp
+*.iex
+*.htm
+*.sct
+*.map
+
+# Keil 用户个人配置（每个人本机不同）
+*.uvguix.*
+*.uvoptx
+*.uvopt
+JLinkLog.txt
+*.jlink
+
+# 系统杂项
+.DS_Store
+Thumbs.db
