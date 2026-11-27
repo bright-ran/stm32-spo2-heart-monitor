@@ -3,6 +3,7 @@ Objects/
 Listings/
 *.o
 *.d
+*.dep
 *.crf
 *.axf
 *.hex
@@ -12,13 +13,17 @@ Listings/
 *.htm
 *.sct
 *.map
+*.lst
 
-# Keil 用户个人配置（每个人本机不同）
+# Keil 用户个人配置
 *.uvguix.*
 *.uvoptx
 *.uvopt
 JLinkLog.txt
 *.jlink
+
+# 备份的嵌套仓库
+.git.bak/
 
 # 系统杂项
 .DS_Store
