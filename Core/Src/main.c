@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "cmsis_os.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -30,12 +31,25 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef struct {
+    uint32_t red;
+    uint32_t ir;
+} PPG_Data_t;
 
+typedef enum { PPG_OFFLINE, NO_FINGER, COLLECTING, WINDOW_READY } PPG_State;
+typedef struct {
+    int32_t hr, spo2;          /* -1 means unavailable */
+    PPG_State state;
+    float temp;
+    uint8_t temp_ok;
+} Readings;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define FINGER_THRESHOLD 50000U
+#define STEP_SAMPLES FreqS
+#define PPG_GAP UINT32_MAX  /* outside 18-bit ADC range */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -53,8 +67,46 @@ UART_HandleTypeDef huart1;
 
 SRAM_HandleTypeDef hsram3;
 
+osThreadId_t PPGTaskHandle;
+const osThreadAttr_t PPGTask_attributes = {
+  .name = "PPGTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityHigh,
+};
+osThreadId_t LEDTaskHandle;
+const osThreadAttr_t LEDTask_attributes = {
+  .name = "LEDTask",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+osThreadId_t AlgorithmTaskHandle;
+const osThreadAttr_t AlgorithmTask_attributes = {
+  .name = "AlgorithmTask",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityAboveNormal,
+};
+osThreadId_t TempTaskHandle;
+const osThreadAttr_t TempTask_attributes = {
+  .name = "TempTask",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityBelowNormal,
+};
+osThreadId_t UARTTaskHandle;
+const osThreadAttr_t UARTTask_attributes = {
+  .name = "UARTTask",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityLow,
+};
+osMessageQueueId_t myQueue01Handle;
+const osMessageQueueAttr_t myQueue01_attributes = { .name = "myQueue01" };
+osMessageQueueId_t myQueue02Handle;
+const osMessageQueueAttr_t myQueue02_attributes = { .name = "myQueue02" };
+osMutexId_t DataMutexHandle;
+const osMutexAttr_t DataMutex_attributes = { .name = "DataMutex" };
 /* USER CODE BEGIN PV */
-
+static Readings latest = {-1, -1, PPG_OFFLINE, 0.0f, 0};
+/* Watch these in Keil. Counts refer to the software queues only. */
+static volatile uint32_t sampleDrops, waveDrops, ppgRestarts;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -65,45 +117,104 @@ static void MX_USART1_UART_Init(void);
 static void MX_FSMC_Init(void);
 static void MX_I2C3_Init(void);
 static void MX_SPI1_Init(void);
+void StartPPGTask(void *argument);
+void StartLEDTask(void *argument);
+void StartAlgorithmTask(void *argument);
+void StartTempTask(void *argument);
+void StartUARTTask(void *argument);
 /* USER CODE BEGIN PFP */
-static uint32_t red_buffer[BUFFER_SIZE];
-static uint32_t ir_buffer[BUFFER_SIZE];
-#define BUFFER_LEN 500
-uint16_t sample_cnt = 0;
-
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
 int fputc(int ch, FILE *f)
 {
-  HAL_UART_Transmit(&huart1, (uint8_t *)&ch,1,0xFFFF);
-  return ch;
-	
+    uint8_t c = (uint8_t)ch;
+    (void)f;
+    return HAL_UART_Transmit(&huart1, &c, 1, 20) == HAL_OK ? ch : EOF;
 }
 
-static HAL_StatusTypeDef CollectSamples(uint16_t start, uint16_t count)
+static uint32_t ticks_ms(uint32_t ms)
 {
-  uint16_t index;
-  uint32_t tick_start;
+    return (ms * osKernelGetTickFreq() + 999U) / 1000U;
+}
 
-  for (index = start; index < (start + count); index++)
-  {
-    tick_start = HAL_GetTick();
-    while (MAX30102_ReadSample(&red_buffer[index], &ir_buffer[index]) != HAL_OK)
-    {
-      if ((HAL_GetTick() - tick_start) > 500)
-      {
-        return HAL_TIMEOUT;
-      }
+static void publish_ppg(PPG_State state, int32_t hr, int32_t spo2)
+{
+    if (osMutexAcquire(DataMutexHandle, osWaitForever) != osOK) Error_Handler();
+    latest.state = state;
+    latest.hr = hr;
+    latest.spo2 = spo2;
+    osMutexRelease(DataMutexHandle);
+}
+
+static Readings snapshot(void)
+{
+    Readings copy;
+    if (osMutexAcquire(DataMutexHandle, osWaitForever) != osOK) Error_Handler();
+    copy = latest;
+    osMutexRelease(DataMutexHandle);
+    return copy;
+}
+
+/* Only the acquisition task calls this. Do not join discontinuous windows. */
+static void flush_samples(void)
+{
+    const PPG_Data_t gap = { PPG_GAP, 0 };
+    if (osMessageQueueReset(myQueue01Handle) != osOK ||
+        osMessageQueuePut(myQueue01Handle, &gap, 0, 0) != osOK ||
+        osMessageQueueReset(myQueue02Handle) != osOK)
+        Error_Handler();
+}
+
+static void process_sample(PPG_Data_t p)
+{
+    static uint32_t red[BUFFER_SIZE], ir[BUFFER_SIZE];
+    static uint32_t used;
+    int32_t hr, spo2;
+    int8_t hr_ok, spo2_ok;
+    if (p.red == PPG_GAP || p.ir < FINGER_THRESHOLD) {
+        used = 0;
+        publish_ppg(p.red == PPG_GAP ? PPG_OFFLINE : NO_FINGER, -1, -1);
+        return;
     }
+    if (used == 0) publish_ppg(COLLECTING, -1, -1);
+    red[used] = p.red;
+    ir[used++] = p.ir;
+    if (used < BUFFER_SIZE) return;
 
-    /* push each raw sample to the LCD for real-time scrolling waveform */
-    NT35510_Waveform_Push(red_buffer[index], ir_buffer[index]);
-  }
-  return HAL_OK;
+    maxim_heart_rate_and_oxygen_saturation(ir, BUFFER_SIZE, red,
+                                          &spo2, &spo2_ok, &hr, &hr_ok);
+    /* Keep the original project's display limits. */
+    if (!hr_ok || hr < 40 || hr > 200) hr = -1;
+    if (!spo2_ok || spo2 < 70 || spo2 > 100) spo2 = -1;
+    publish_ppg(WINDOW_READY, hr, spo2);
+    used = BUFFER_SIZE - STEP_SAMPLES;
+    memmove(red, red + STEP_SAMPLES, used * sizeof(red[0]));
+    memmove(ir, ir + STEP_SAMPLES, used * sizeof(ir[0]));
+}
+
+/* Same text positions as the current BSP. Its normal API cannot blank temp. */
+static void draw_field(uint16_t y, char *text)
+{
+    LCD_SetColors(WHITE, BLACK);
+    NT35510_Clear(160, y, 128, 32);
+    NT35510_DisplayStringEx(160, y, 32, 32, (uint8_t *)text, 0);
+}
+
+static void draw_readings(Readings r)
+{
+    char buf[16];
+    if (r.temp_ok) {
+        NT35510_VitalSigns_Update(r.hr, r.spo2, r.temp);
+        return;
+    }
+    if (r.hr >= 0) snprintf(buf, sizeof buf, "%ld", (long)r.hr);
+    draw_field(60, r.hr < 0 ? "---" : buf);
+    if (r.spo2 >= 0) snprintf(buf, sizeof buf, "%ld", (long)r.spo2);
+    draw_field(140, r.spo2 < 0 ? "---" : buf);
+    draw_field(220, "---");
 }
 /* USER CODE END 0 */
 
@@ -115,17 +226,8 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-	int32_t heart_rate = 0;
-  int32_t spo2 = 0;
-  int8_t hr_valid = 0;
-  int8_t spo2_valid = 0;
-  uint8_t max30102_ready = 0;
-	float temperature = 0.0f;
-	int32_t lcd_heart_rate = -1;
-	int32_t lcd_spo2 = -1;
-	HAL_StatusTypeDef status;
 
-  /* USER CODE END 1 */
+/* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
 
@@ -151,116 +253,53 @@ int main(void)
   MX_I2C3_Init();
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
-	NT35510_Init();
-	NT35510_VitalSigns_Init();   /* draw HR/SpO2/Temp labels */
-	NT35510_Waveform_Init();     /* draw waveform frames and titles */
-	
-	printf("\r\nSystem started.\r\n");
-	status = MAX30102_Init();
-if (status == HAL_OK)
-{
-    max30102_ready = 1;
-    printf("MAX30102 detected.\r\n");
-    printf("Keep your finger still; first result takes about 4 seconds.\r\n");
+  /* PG6 is active-low flash CS. The repo font driver accesses SPI DR directly. */
+  HAL_GPIO_WritePin(GPIOG, GPIO_PIN_6, GPIO_PIN_SET);
+  __HAL_SPI_ENABLE(&hspi1);
+  printf("\r\nBoot: LCD init\r\n");
+  NT35510_Init();
+  NT35510_VitalSigns_Init();
+  NT35510_Waveform_Init();
+  printf("Boot: RTOS init\r\n");
+/* USER CODE END 2 */
+  if (osKernelInitialize() != osOK) Error_Handler();
+  DataMutexHandle = osMutexNew(&DataMutex_attributes);
+  /* USER CODE BEGIN RTOS_MUTEX */
+  if (!DataMutexHandle) Error_Handler();
+  /* USER CODE END RTOS_MUTEX */
+  /* USER CODE BEGIN RTOS_SEMAPHORES */
+  /* USER CODE END RTOS_SEMAPHORES */
+  /* USER CODE BEGIN RTOS_TIMERS */
+  /* USER CODE END RTOS_TIMERS */
+  myQueue01Handle = osMessageQueueNew(64, sizeof(PPG_Data_t), &myQueue01_attributes);
+  myQueue02Handle = osMessageQueueNew(32, sizeof(PPG_Data_t), &myQueue02_attributes);
+  /* USER CODE BEGIN RTOS_QUEUES */
+  if (!myQueue01Handle || !myQueue02Handle ||
+      osMessageQueueGetMsgSize(myQueue01Handle) != sizeof(PPG_Data_t) ||
+      osMessageQueueGetMsgSize(myQueue02Handle) != sizeof(PPG_Data_t))
+      Error_Handler();
+  /* USER CODE END RTOS_QUEUES */
+  PPGTaskHandle = osThreadNew(StartPPGTask, NULL, &PPGTask_attributes);
+  LEDTaskHandle = osThreadNew(StartLEDTask, NULL, &LEDTask_attributes);
+  AlgorithmTaskHandle = osThreadNew(StartAlgorithmTask, NULL, &AlgorithmTask_attributes);
+  TempTaskHandle = osThreadNew(StartTempTask, NULL, &TempTask_attributes);
+  UARTTaskHandle = osThreadNew(StartUARTTask, NULL, &UARTTask_attributes);
 
-  
-    if (CollectSamples(0, BUFFER_SIZE) != HAL_OK)
-    {
-        max30102_ready = 0;
-        printf("MAX30102 sample timeout.\r\n");
-    }
-}
-else
-{
-    printf("MAX30102 not found. Check VCC, GND, SCL and SDA.\r\n");
-}
+  /* USER CODE BEGIN RTOS_THREADS */
+  if (!PPGTaskHandle || !LEDTaskHandle || !AlgorithmTaskHandle ||
+      !TempTaskHandle || !UARTTaskHandle) Error_Handler();
+  /* USER CODE END RTOS_THREADS */
+  /* USER CODE BEGIN RTOS_EVENTS */
+  /* USER CODE END RTOS_EVENTS */
+  osKernelStart();
 
-  /* USER CODE END 2 */
-
-  /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  Error_Handler(); /* Scheduler returned unexpectedly */
   while (1)
   {
     /* USER CODE END WHILE */
-
     /* USER CODE BEGIN 3 */
-		uint8_t msg[] = "UART1 OK\r\n";
-
-    HAL_UART_Transmit(&huart1, msg, sizeof(msg) - 1, 100);
-    HAL_Delay(1000);
-			
-		
-
-   
-		
-		
-    float temp_value;  //USART print temperature
-    HAL_StatusTypeDef temp_status;
-    temp_status = TMP117_ReadTemperature(&temp_value);
-    if (temp_status == HAL_OK)
-    {
-        temperature = temp_value;
-        printf("TMP117 Temperature = %.2f C\r\n", temperature);
-    }
-    else
-    {      
-        printf("TMP117 read failed, HAL status = %d\r\n",
-               (int)temp_status);
-    }
-
-   
-		
-		
-    if (max30102_ready)
-    {
-        memmove(red_buffer, &red_buffer[25],75 * sizeof(uint32_t));
-        memmove(ir_buffer, &ir_buffer[25],75 * sizeof(uint32_t));
-
-        if (CollectSamples(75, 25) != HAL_OK)
-        {
-            max30102_ready = 0;
-            printf("MAX30102 sample timeout.\r\n");
-        }
-        else
-        {
-            if (ir_buffer[BUFFER_SIZE - 1] < 50000)
-            {
-                printf("MAX30102: no finger detected.\r\n");
-            }
-            else
-            {
-                maxim_heart_rate_and_oxygen_saturation(ir_buffer, BUFFER_SIZE,red_buffer,&spo2, &spo2_valid,&heart_rate, &hr_valid);
-
-                if (hr_valid && heart_rate >= 40 && heart_rate <= 200)
-                {
-                    lcd_heart_rate = heart_rate;
-                }
-
-                if (spo2_valid && spo2 >= 70 && spo2 <= 100)
-                {
-                    lcd_spo2 = spo2;
-                }
-
-                if ((lcd_heart_rate >= 0) && (lcd_spo2 >= 0))
-                {
-                    printf("Heart rate = %ld bpm, SpO2 = %ld %%\r\n",(long)lcd_heart_rate,(long)lcd_spo2);
-                }
-                else
-                {
-                    printf("MAX30102: calculating, keep your finger still.\r\n");
-                }
-            }
-        }
-    }
- 
-    NT35510_VitalSigns_Update(lcd_heart_rate, lcd_spo2,temperature );
-
   }
-	
-
-    
-		
-
   /* USER CODE END 3 */
 }
 
@@ -559,6 +598,136 @@ static void MX_FSMC_Init(void)
 /* USER CODE BEGIN 4 */
 
 /* USER CODE END 4 */
+
+/* USER CODE BEGIN Header_StartPPGTask */
+/* USER CODE END Header_StartPPGTask */
+void StartPPGTask(void *argument)
+{
+  /* USER CODE BEGIN 5 */
+    (void)argument;
+    PPG_Data_t p;
+    uint32_t last;
+    HAL_StatusTypeDef rc;
+    for (;;) {
+        if (MAX30102_Init() != HAL_OK) {
+            ++ppgRestarts;
+            osDelay(ticks_ms(2000));
+            continue;
+        }
+        last = HAL_GetTick();
+        for (;;) {
+            rc = MAX30102_ReadSample(&p.red, &p.ir);
+            if (rc == HAL_OK) {
+                last = HAL_GetTick();
+                if (osMessageQueuePut(myQueue01Handle, &p, 0, 0) != osOK) {
+                    ++sampleDrops;
+                    flush_samples();
+                    osDelay(1);
+                    continue;
+                }
+                if (osMessageQueuePut(myQueue02Handle, &p, 0, 0) != osOK)
+                    ++waveDrops;
+                osDelay(1);
+            } else if (rc == HAL_BUSY && HAL_GetTick() - last < 500U) {
+                osDelay(ticks_ms(10));
+            } else {
+                ++ppgRestarts;
+                flush_samples();
+                osDelay(ticks_ms(1000));
+                break;
+            }
+        }
+    }
+  /* USER CODE END 5 */
+}
+
+/* USER CODE BEGIN Header_StartLEDTask */
+/* USER CODE END Header_StartLEDTask */
+void StartLEDTask(void *argument)
+{
+  /* USER CODE BEGIN StartLEDTask */
+    (void)argument;
+    /* The CubeMX task is named LEDTask. It owns the NT35510 LCD. */
+    PPG_Data_t wave;
+    uint32_t last = osKernelGetTickCount() - ticks_ms(500);
+    for (;;) {
+        if (osMessageQueueGet(myQueue02Handle, &wave, NULL, ticks_ms(40)) == osOK)
+            NT35510_Waveform_Push(wave.red, wave.ir);
+        if (osKernelGetTickCount() - last >= ticks_ms(500)) {
+            last = osKernelGetTickCount();
+            draw_readings(snapshot());
+        }
+    }
+  /* USER CODE END StartLEDTask */
+}
+
+/* USER CODE BEGIN Header_StartAlgorithmTask */
+/* USER CODE END Header_StartAlgorithmTask */
+void StartAlgorithmTask(void *argument)
+{
+  /* USER CODE BEGIN StartAlgorithmTask */
+    (void)argument;
+    PPG_Data_t p;
+    for (;;) {
+        if (osMessageQueueGet(myQueue01Handle, &p, NULL, ticks_ms(600)) != osOK)
+            { p.red = PPG_GAP; p.ir = 0; }
+        process_sample(p);
+    }
+  /* USER CODE END StartAlgorithmTask */
+}
+
+/* USER CODE BEGIN Header_StartTempTask */
+/* USER CODE END Header_StartTempTask */
+void StartTempTask(void *argument)
+{
+  /* USER CODE BEGIN StartTempTask */
+    (void)argument;
+    float t;
+    HAL_StatusTypeDef rc;
+    for (;;) {
+        rc = TMP117_ReadTemperature(&t);
+        if (osMutexAcquire(DataMutexHandle, osWaitForever) != osOK) Error_Handler();
+        latest.temp_ok = (rc == HAL_OK);
+        if (latest.temp_ok) latest.temp = t;
+        osMutexRelease(DataMutexHandle);
+        osDelay(ticks_ms(1000));
+    }
+  /* USER CODE END StartTempTask */
+}
+
+/* USER CODE BEGIN Header_StartUARTTask */
+/* USER CODE END Header_StartUARTTask */
+void StartUARTTask(void *argument)
+{
+  /* USER CODE BEGIN StartUARTTask */
+    (void)argument;
+    static const char *const names[] = {
+        "offline", "no finger", "collecting", "window ready"
+    };
+    Readings r;
+    for (;;) {
+        r = snapshot();
+        printf("PPG=%s HR=%ld SpO2=%ld Temp=", names[r.state],
+               (long)r.hr, (long)r.spo2);
+        if (r.temp_ok) printf("%.2f C", (double)r.temp);
+        else printf("---");
+        printf(" drops=%lu waveDrops=%lu retries=%lu\r\n",
+               (unsigned long)sampleDrops, (unsigned long)waveDrops,
+               (unsigned long)ppgRestarts);
+        osDelay(ticks_ms(1000));
+    }
+  /* USER CODE END StartUARTTask */
+}
+
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  /* USER CODE BEGIN Callback 0 */
+  /* USER CODE END Callback 0 */
+  if (htim->Instance == TIM6) HAL_IncTick();
+  /* USER CODE BEGIN Callback 1 */
+  /* USER CODE END Callback 1 */
+}
 
 /**
   * @brief  This function is executed in case of error occurrence.
